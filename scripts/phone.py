@@ -12,12 +12,14 @@ phone/.env (https://HOST, or the phone client's wss://HOST/device).
     python scripts/phone.py POST "/files/push?path=/sdcard/Download/notes.txt" --data-file notes.txt
 
 JSON replies are printed; a reply that is not JSON (a screenshot, a recording, a file) needs -o FILE. The
-status line and the reply's X-* headers go to stderr. Exit status: 0 for a 2xx reply, 1 for any other,
-2 for a mistake in the call or the setup. Standard library only. On Windows, user environment variables are
-visible in PowerShell but not in Git Bash.
+status line and the reply's X-* headers go to stderr. Exit status: 0 for a 2xx reply, 1 for any other, or
+for one lost or cut short on the way, 2 for a mistake in the call or the setup. Only a whole 2xx reply is
+saved, so FILE keeps what it held otherwise. Standard library only. On Windows, user environment variables
+are visible in PowerShell but not in Git Bash.
 """
 
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -82,6 +84,21 @@ def build_request(method: str, path: str, body: bytes | None, base: str, token: 
     return urllib.request.Request(base + path, data=body, headers=headers, method=method)
 
 
+def read_reply(resp) -> tuple[bytes, str | None]:
+    """The reply's bytes, and how it was cut short, or None if it came whole. A file's X-File-Size is its
+    size on the phone: a reply can end as a whole one does with less than that."""
+    try:
+        data, broke = resp.read(), False
+    except http.client.IncompleteRead as e:
+        data, broke = e.partial, True
+    except OSError as e:  # the connection lost, or no more of it in the time allowed
+        return b"", f"the connection broke ({e})"
+    size = resp.headers.get("X-File-Size", "")
+    if size.isdigit() and len(data) < int(size):
+        return data, f"{len(data):,} of {int(size):,} bytes came"
+    return data, f"{len(data):,} bytes came, and more was to" if broke else None
+
+
 def run(args: argparse.Namespace, env: dict, out, err) -> int:
     base = relay_base(env, args.env_file)
     token = agent_token(env)
@@ -105,20 +122,30 @@ def run(args: argparse.Namespace, env: dict, out, err) -> int:
     elif args.method != "GET":
         body = b"{}"  # the relay takes a JSON object on every POST, even an empty one
     request = build_request(args.method, args.path, body, base, token, raw_body=bool(args.data_file))
+    again = "Ask for it again" if args.method == "GET" else "The phone may have done it all the same: check before you ask again"
     try:
         with urllib.request.urlopen(request, timeout=args.wait) as resp:
-            status, headers, data = resp.status, resp.headers, resp.read()
+            status, headers = resp.status, resp.headers
+            data, short = read_reply(resp)
     except urllib.error.HTTPError as e:
-        status, headers, data = e.code, e.headers, e.read()
+        status, headers = e.code, e.headers
+        data, short = read_reply(e)
         e.close()
     except urllib.error.URLError as e:
         raise SetupError(f"could not reach the relay: {e.reason}")
+    except (http.client.HTTPException, OSError) as e:  # a short file can be lost before its first byte
+        err.write(f"phone.py: the connection broke before a reply came ({e}). {again}\n")
+        return 1
     kind = headers.get("Content-Type", "")
     err.write(f"HTTP {status} {kind} {len(data)} bytes\n")
     for name, value in headers.items():
         if name.lower().startswith("x-"):
             err.write(f"{name}: {value}\n")
-    if args.output:
+    if short:
+        err.write(f"phone.py: the reply was cut short: {short}. Nothing was saved or printed. {again}\n")
+        return 1
+    ok = 200 <= status < 300
+    if args.output and ok:
         try:
             with open(args.output, "wb") as f:
                 f.write(data)
@@ -127,10 +154,12 @@ def run(args: argparse.Namespace, env: dict, out, err) -> int:
         err.write(f"saved to {args.output}\n")
     elif "json" in kind or not data:
         out.write(data.decode("utf-8", errors="replace") + "\n")
-    else:
+    elif ok:
         err.write("the reply is not JSON: use -o FILE to save it\n")
         return 2
-    return 0 if 200 <= status < 300 else 1
+    else:
+        err.write("the reply is an error, and not the relay's own JSON\n")
+    return 0 if ok else 1
 
 
 def utf8(stream):
