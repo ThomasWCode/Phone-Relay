@@ -391,18 +391,21 @@ export class DeviceHub extends DurableObject<Env> {
   }
 
   // A file from the phone (a pull, a recording), streamed to the agent as it arrives. The response
-  // starts at the phone's start message; each chunk is acked once the agent's side has taken it, so
-  // the phone never runs more than STREAM_WINDOW chunks ahead of a slow reader.
+  // starts at the phone's start message, with the size it gives as the Content-Length, so a body cut
+  // short is seen as one by whatever reads it; each chunk is acked once the agent's side has taken it,
+  // so the phone never runs more than STREAM_WINDOW chunks ahead of a slow reader.
   private download(ws: WebSocket, command: Command, done: (s: number, e?: string, x?: Record<string, unknown>) => Response): Promise<Response> {
     const started = Date.now();
     let respond!: (r: Response) => void;
     const response = new Promise<Response>((resolve) => (respond = resolve));
     let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
+    let size: number | null = null;
     let bytes = 0;
     const { id, reply } = this.dispatch(ws, command, (msg) => {
       if (msg.type === "start" && !writer) {
-        const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
-        writer = writable.getWriter();
+        size = Number.isSafeInteger(msg.size) && (msg.size as number) >= 0 ? (msg.size as number) : null;
+        const { readable, writable } = size === null ? new TransformStream<Uint8Array, Uint8Array>() : new FixedLengthStream(size);
+        writer = writable.getWriter() as WritableStreamDefaultWriter<Uint8Array>;
         respond(
           new Response(readable, {
             status: 200,
@@ -416,9 +419,10 @@ export class DeviceHub extends DurableObject<Env> {
           }),
         );
       } else if (msg.type === "chunk" && writer && typeof msg.data === "string") {
-        const data = base64ToBytes(msg.data);
+        // A file that grew as it was read goes as long as it was said to be.
+        const data = base64ToBytes(msg.data).subarray(0, size === null ? undefined : size - bytes);
         bytes += data.length;
-        writer.write(data).then(
+        (data.length ? writer.write(data) : Promise.resolve()).then(
           () => this.sendSide(ws, id, { type: "ack", seq: msg.seq }),
           () => this.sendSide(ws, id, { type: "cancel" }), // the agent went away
         );
@@ -432,10 +436,12 @@ export class DeviceHub extends DurableObject<Env> {
         respond(r.ok ? done(502, "device_error", { detail: "the phone sent no file" }) : done(...this.failure(r)));
         return;
       }
-      this.log("agent", command.cmd, { ...summariseArgs(command), bytes }, r.ok, r.ok ? undefined : r.error, Date.now() - started);
+      // The phone's word that it is done is not enough: what came has to be as long as it said.
+      const error = !r.ok ? (r.error ?? "device_error") : size !== null && bytes < size ? "cut_short" : undefined;
+      this.log("agent", command.cmd, { ...summariseArgs(command), bytes, ...(size === null ? {} : { size }) }, !error, error, Date.now() - started);
       // A failure after the start cuts the body short, so the agent sees an incomplete transfer, not a whole file.
-      if (r.ok) void writer.close().catch(() => {});
-      else void writer.abort(r.error ?? "device_error").catch(() => {});
+      if (error) void writer.abort(error).catch(() => {});
+      else void writer.close().catch(() => {});
     });
     return response;
   }

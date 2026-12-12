@@ -8,6 +8,8 @@ Cloudflare account and no phone. Run from the repository root after
     python scripts/e2e_test.py
 """
 
+import base64
+import http.client
 import io
 import json
 import os
@@ -18,11 +20,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+
+from websockets.sync.client import connect
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RELAY = os.path.join(ROOT, "relay")
@@ -49,6 +54,43 @@ def request(method, path, token=AGENT, body=None, raw=None, timeout=60):
             return resp.status, dict(resp.headers), resp.read()
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers), e.read()
+
+
+def download(path, timeout=60):
+    """A file from the relay: status, headers, the bytes that came, and whether the reply ended as a whole one does."""
+    req = urllib.request.Request(BASE + path, headers={"Authorization": f"Bearer {AGENT}"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        try:
+            return resp.status, dict(resp.headers), resp.read(), True
+        except http.client.IncompleteRead as e:
+            return resp.status, dict(resp.headers), e.partial, False
+        except OSError:
+            return resp.status, dict(resp.headers), b"", False
+
+
+def odd_phone(size, chunks, end):
+    """A phone that answers one download: it says the file is `size` bytes (None: says no size), sends `chunks`, each once
+    the last is taken, and then ends with the reply `end`, or with its connection dropped where that is None."""
+    ws = connect(f"ws://127.0.0.1:{PORT}/device", additional_headers={"Authorization": f"Bearer {DEVICE}"}, max_size=None)
+    ws.send(json.dumps({"type": "hello", "client": "odd-phone", "version": "0"}))
+
+    def answer():
+        try:
+            command = json.loads(ws.recv(timeout=30))
+            start = {"id": command["id"], "type": "start", "mime": "application/octet-stream", "headers": {}}
+            ws.send(json.dumps(start if size is None else {**start, "size": size}))
+            for seq, chunk in enumerate(chunks):
+                ws.send(json.dumps({"id": command["id"], "type": "chunk", "seq": seq, "data": base64.b64encode(chunk).decode()}))
+                ws.recv(timeout=30)
+            if end is not None:
+                ws.send(json.dumps({"id": command["id"], **end}))
+                time.sleep(1)
+        finally:
+            ws.close()
+
+    thread = threading.Thread(target=answer, daemon=True)
+    thread.start()
+    return thread
 
 
 def check(name, cond, info=""):
@@ -366,6 +408,7 @@ def main():
         check("pull it back intact", s == 200 and b == big, f"{s} {len(b)} bytes")
         check("pull headers", h.get("X-File-Size") == str(len(big)) and h.get("X-File-Path") == "/sdcard/Download/big file.bin"
               and h.get("Content-Type") == "application/octet-stream", str(h))
+        check("a download says its length", h.get("Content-Length") == str(len(big)), str(h))
         s, _, b = request("POST", "/files/push?path=/sdcard/Download/empty.txt", raw=b"")
         check("push an empty file", s == 200 and j(b).get("bytes") == 0, f"{s} {b[:200]}")
         s, h, b = request("GET", "/files/pull?path=/sdcard/Download/empty.txt")
@@ -512,6 +555,40 @@ def main():
         check("stop file makes client exit", exited and client.returncode == 0, f"rc={client.returncode}")
         check("device offline after stop file",
               wait_for(lambda: j(request("GET", "/admin/status", token=ADMIN)[2]).get("device_online") is False, 15))
+
+        # ---- a download that breaks on the way is never taken for a whole one ----
+        online = lambda: j(request("GET", "/admin/status", token=ADMIN)[2]).get("device_online")
+        half, rest = os.urandom(200_000), os.urandom(200_000)
+        whole = {"ok": True, "result": {}}
+        pull = "/files/pull?path=/sdcard/Download/a.bin"
+        script_env = {**os.environ, "PHONE_RELAY_URL": BASE, "PHONE_RELAY_AGENT_TOKEN": AGENT}
+        target = os.path.join(tmp, "pulled.bin")
+        for how, end in (("the phone fails", {"ok": False, "error": "device_error"}), ("its connection drops", None),
+                         ("the phone says it is done too soon", whole)):
+            wait_for(lambda: online() is False, 15)
+            phone = odd_phone(400_000, [half], end)
+            wait_for(lambda: online() is True, 15)
+            s, h, b, ended = download(pull)
+            phone.join(30)
+            check(f"cut short when {how}: the reply does not end as a whole one", not ended and len(b) <= len(half)
+                  and h.get("Content-Length") == "400000", f"ended={ended} {len(b)} bytes {h}")
+            wait_for(lambda: online() is False, 15)
+            phone = odd_phone(400_000, [half], end)
+            wait_for(lambda: online() is True, 15)
+            run = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "phone.py"), "GET", pull, "-o", target],
+                                 env=script_env, capture_output=True, text=True, timeout=60)
+            phone.join(30)
+            check(f"cut short when {how}: phone.py exits 1 and saves nothing", run.returncode == 1 and "cut short" in run.stderr
+                  and not os.path.exists(target), f"rc={run.returncode} {run.stderr[-300:]}")
+        for how, size, chunks, want in (("a file that grew as it was read goes as long as it was said to be", 300_000, [half, rest], (half + rest)[:300_000]),
+                                        ("a file of no said size still goes", None, [half, rest], half + rest)):
+            wait_for(lambda: online() is False, 15)
+            phone = odd_phone(size, chunks, whole)
+            wait_for(lambda: online() is True, 15)
+            s, h, b, ended = download(pull)
+            phone.join(30)
+            check(how, ended and b == want, f"ended={ended} {len(b)} bytes {h}")
+        wait_for(lambda: online() is False, 15)
 
         # ---- wrong device token ----
         bad = subprocess.run([sys.executable, os.path.join(PHONE, "phone_client.py"), "--env", "/nonexistent",
