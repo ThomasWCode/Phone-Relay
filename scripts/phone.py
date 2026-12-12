@@ -12,12 +12,13 @@ phone/.env (https://HOST, or the phone client's wss://HOST/device).
     python scripts/phone.py POST "/files/push?path=/sdcard/Download/notes.txt" --data-file notes.txt
 
 JSON replies are printed; a reply that is not JSON (a screenshot, a recording, a file) needs -o FILE. The
-status line and the reply's X-* headers go to stderr. Exit status: 0 for a 2xx reply, 1 for any other,
-2 for a mistake in the call or the setup. Standard library only. On Windows, user environment variables are
-visible in PowerShell but not in Git Bash.
+status line and the reply's X-* headers go to stderr. Exit status: 0 for a 2xx reply, 1 for any other, or
+for one cut short on the way (nothing of it is saved), 2 for a mistake in the call or the setup. Standard
+library only. On Windows, user environment variables are visible in PowerShell but not in Git Bash.
 """
 
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -82,6 +83,21 @@ def build_request(method: str, path: str, body: bytes | None, base: str, token: 
     return urllib.request.Request(base + path, data=body, headers=headers, method=method)
 
 
+def read_reply(resp) -> tuple[bytes, str | None]:
+    """The reply's bytes, and how it was cut short, or None if it came whole. A file's X-File-Size is its
+    size on the phone: a reply can end as a whole one does with less than that."""
+    try:
+        data, broke = resp.read(), False
+    except http.client.IncompleteRead as e:
+        data, broke = e.partial, True
+    except OSError as e:  # the connection lost, or no more of it in the time allowed
+        return b"", f"the connection broke ({e})"
+    size = resp.headers.get("X-File-Size", "")
+    if size.isdigit() and len(data) != int(size):
+        return data, f"{len(data):,} of {int(size):,} bytes came"
+    return data, f"{len(data):,} bytes came, and more was to" if broke else None
+
+
 def run(args: argparse.Namespace, env: dict, out, err) -> int:
     base = relay_base(env, args.env_file)
     token = agent_token(env)
@@ -107,9 +123,10 @@ def run(args: argparse.Namespace, env: dict, out, err) -> int:
     request = build_request(args.method, args.path, body, base, token, raw_body=bool(args.data_file))
     try:
         with urllib.request.urlopen(request, timeout=args.wait) as resp:
-            status, headers, data = resp.status, resp.headers, resp.read()
+            status, headers = resp.status, resp.headers
+            data, short = read_reply(resp)
     except urllib.error.HTTPError as e:
-        status, headers, data = e.code, e.headers, e.read()
+        status, headers, data, short = e.code, e.headers, e.read(), None
         e.close()
     except urllib.error.URLError as e:
         raise SetupError(f"could not reach the relay: {e.reason}")
@@ -118,6 +135,9 @@ def run(args: argparse.Namespace, env: dict, out, err) -> int:
     for name, value in headers.items():
         if name.lower().startswith("x-"):
             err.write(f"{name}: {value}\n")
+    if short:
+        err.write(f"phone.py: the reply was cut short: {short}. Nothing was saved or printed: ask for it again\n")
+        return 1
     if args.output:
         try:
             with open(args.output, "wb") as f:

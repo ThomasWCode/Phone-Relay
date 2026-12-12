@@ -23,15 +23,28 @@ TOKEN = "t0ken-" + "x" * 40
 
 
 class Relay(BaseHTTPRequestHandler):
-    """Answers like the relay: JSON for most paths, JPEG bytes for /shot, a 401 without the token."""
+    """Answers like the relay: JSON for most paths, JPEG bytes for /shot, a 401 without the token, and files
+    (/file/...) that come whole or cut short."""
     seen: list = []
 
     def log_message(self, *args):
         pass
 
+    def send_a_file(self, how):
+        """Ten bytes of a file of twenty, or of ten (/file/whole)."""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("X-File-Size", {"whole": "10", "unsized": ""}.get(how, "20"))
+        if how == "broken":  # the body ends before the length it gave
+            self.send_header("Content-Length", "20")
+        self.end_headers()
+        self.wfile.write(b"0123456789")
+
     def handle_request(self):
         length = int(self.headers.get("Content-Length") or 0)
         Relay.seen.append((self.command, self.path, dict(self.headers), self.rfile.read(length)))
+        if self.path.startswith("/file/"):
+            return self.send_a_file(self.path.rsplit("/", 1)[1])
         if self.headers.get("Authorization") != "Bearer " + TOKEN:
             code, body, kind = 401, b'{"ok":false,"error":"unauthorized"}', "application/json"
         elif self.path == "/shot":
@@ -119,6 +132,30 @@ class PhoneScriptTest(unittest.TestCase):
             self.assertEqual((code, out), (0, ""))
             with open(target, "rb") as f:
                 self.assertEqual(f.read(), b"\xff\xd8\xff\xe0jpeg")
+
+    def test_a_file_cut_short_exits_1_and_leaves_what_was_there(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "a.bin")
+            for how in ("short", "broken"):  # ended as a whole reply does, and broken off
+                with open(target, "wb") as f:
+                    f.write(b"an earlier copy")
+                code, out, err = self.call("GET", "/file/" + how, "-o", target)
+                self.assertEqual((code, out), (1, ""), how)
+                self.assertIn("cut short: 10 of 20 bytes came", err)
+                self.assertNotIn("saved to", err)
+                with open(target, "rb") as f:
+                    self.assertEqual(f.read(), b"an earlier copy", how)
+            for how in ("whole", "unsized"):
+                code, _, err = self.call("GET", "/file/" + how, "-o", target)
+                self.assertEqual(code, 0, err)
+                with open(target, "rb") as f:
+                    self.assertEqual(f.read(), b"0123456789", how)
+
+    def test_a_connection_lost_part_way_is_said(self):
+        with mock.patch.object(phone.http.client.HTTPResponse, "read", side_effect=ConnectionResetError("reset")):
+            code, out, err = self.call("GET", "/state")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("the connection broke", err)
 
     def test_the_phones_text_is_printed_as_utf8_whatever_the_consoles_code_page(self):
         # stdout as Windows gives it when redirected to a file: the locale's code page.
