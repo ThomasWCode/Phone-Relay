@@ -580,12 +580,26 @@ def main():
             phone.join(30)
             check(f"cut short when {how}: phone.py exits 1 and saves nothing", run.returncode == 1 and "cut short" in run.stderr
                   and not os.path.exists(target), f"rc={run.returncode} {run.stderr[-300:]}")
-        for how, size, chunks, want in (("a file that grew as it was read goes as long as it was said to be", 300_000, [half, rest], (half + rest)[:300_000]),
-                                        ("a file of no said size still goes", None, [half, rest], half + rest)):
+        s, _, b = request("GET", "/admin/log?n=40", token=ADMIN)
+        check("the log says a download was cut short", any(e.get("error") == "cut_short" and e.get("detail", {}).get("file_size") == 400_000
+              for e in j(b).get("entries", [])), f"{s} {b[:300]}")
+        wait_for(lambda: online() is False, 15)
+        phone = odd_phone(10, [b"1234"], {"ok": False, "error": "device_error"})
+        wait_for(lambda: online() is True, 15)
+        run = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "phone.py"), "GET", pull, "-o", target],
+                             env=script_env, capture_output=True, text=True, timeout=60)
+        phone.join(30)
+        check("a few bytes cut short: phone.py says so, with no traceback", run.returncode == 1 and "phone.py: the" in run.stderr
+              and "Traceback" not in run.stderr and not os.path.exists(target), f"rc={run.returncode} {run.stderr[-300:]}")
+        for how, path, size, chunks, want in (
+                ("a file that grew as it was read goes as long as it was said to be", "/sdcard/Download/a.bin", 300_000, [half, rest], (half + rest)[:300_000]),
+                ("a file of no said size still goes", "/sdcard/Download/a.bin", None, [half, rest], half + rest),
+                ("a /proc file, said to be empty, goes whole", "/proc/meminfo", 0, [half], half),
+                ("a /sys file, said to be a page, goes whole", "/sys/kernel/a", 4096, [b"1\n"], b"1\n")):
             wait_for(lambda: online() is False, 15)
             phone = odd_phone(size, chunks, whole)
             wait_for(lambda: online() is True, 15)
-            s, h, b, ended = download(pull)
+            s, h, b, ended = download(f"/files/pull?path={path}")
             phone.join(30)
             check(how, ended and b == want, f"ended={ended} {len(b)} bytes {h}")
         wait_for(lambda: online() is False, 15)

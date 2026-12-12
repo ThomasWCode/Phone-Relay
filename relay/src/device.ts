@@ -98,6 +98,14 @@ async function* chunks(body: ReadableStream<Uint8Array> | null): AsyncGenerator<
   if (buf.length) yield buf;
 }
 
+// How long a download is by the phone's word, or null where it gives none or can't know: Linux says 0, or
+// a page, for a file under /proc or /sys, whatever it holds.
+function saidSize(msg: Record<string, unknown>, command: Command): number | null {
+  const size = msg.size;
+  if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0) return null;
+  return /^\/(proc|sys)\//.test(String((command.args as { path?: unknown }).path ?? "")) ? null : size;
+}
+
 // Headers the phone may set on a download: its own X- headers only.
 function phoneHeaders(h: unknown): Record<string, string> {
   const out: Record<string, string> = {};
@@ -401,9 +409,11 @@ export class DeviceHub extends DurableObject<Env> {
     let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
     let size: number | null = null;
     let bytes = 0;
+    let dropped = 0;
     const { id, reply } = this.dispatch(ws, command, (msg) => {
       if (msg.type === "start" && !writer) {
-        size = Number.isSafeInteger(msg.size) && (msg.size as number) >= 0 ? (msg.size as number) : null;
+        const said = saidSize(msg, command);
+        size = said || null; // nothing of an empty file can be cut short
         const { readable, writable } = size === null ? new TransformStream<Uint8Array, Uint8Array>() : new FixedLengthStream(size);
         writer = writable.getWriter() as WritableStreamDefaultWriter<Uint8Array>;
         respond(
@@ -412,7 +422,7 @@ export class DeviceHub extends DurableObject<Env> {
             headers: {
               "Content-Type": String(msg.mime ?? "application/octet-stream"),
               "Cache-Control": "no-store",
-              "X-File-Size": String(msg.size ?? ""),
+              "X-File-Size": String(said ?? ""),
               ...phoneHeaders(msg.headers),
               ...(command.ignored?.length ? { "X-Ignored-Fields": command.ignored.join(",") } : {}),
             },
@@ -420,8 +430,10 @@ export class DeviceHub extends DurableObject<Env> {
         );
       } else if (msg.type === "chunk" && writer && typeof msg.data === "string") {
         // A file that grew as it was read goes as long as it was said to be.
-        const data = base64ToBytes(msg.data).subarray(0, size === null ? undefined : size - bytes);
+        const came = base64ToBytes(msg.data);
+        const data = came.subarray(0, size === null ? undefined : size - bytes);
         bytes += data.length;
+        dropped += came.length - data.length;
         (data.length ? writer.write(data) : Promise.resolve()).then(
           () => this.sendSide(ws, id, { type: "ack", seq: msg.seq }),
           () => this.sendSide(ws, id, { type: "cancel" }), // the agent went away
@@ -438,7 +450,7 @@ export class DeviceHub extends DurableObject<Env> {
       }
       // The phone's word that it is done is not enough: what came has to be as long as it said.
       const error = !r.ok ? (r.error ?? "device_error") : size !== null && bytes < size ? "cut_short" : undefined;
-      this.log("agent", command.cmd, { ...summariseArgs(command), bytes, ...(size === null ? {} : { size }) }, !error, error, Date.now() - started);
+      this.log("agent", command.cmd, { ...summariseArgs(command), bytes, ...(size === null ? {} : { file_size: size }), ...(dropped ? { dropped } : {}) }, !error, error, Date.now() - started);
       // A failure after the start cuts the body short, so the agent sees an incomplete transfer, not a whole file.
       if (error) void writer.abort(error).catch(() => {});
       else void writer.close().catch(() => {});
